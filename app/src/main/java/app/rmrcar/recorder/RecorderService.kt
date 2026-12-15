@@ -23,6 +23,8 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.PowerManager
 import org.json.JSONArray
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import org.json.JSONObject
 import kotlin.math.abs
 import kotlin.math.cos
@@ -43,6 +45,39 @@ class RecorderService : Service() {
         @Volatile var lastTrip = ""
         @Volatile var running = false
         @Volatile var live = ""
+        @Volatile var instance: RecorderService? = null
+        @Volatile var ready = false
+        @Volatile var protocol = ""
+        @Volatile var isCan = false
+        private val bridgeEx = Executors.newSingleThreadExecutor()
+
+        /** Snapshot for the dashboard inside the app. */
+        fun statusJson(ctx: Context): String {
+            val s = instance
+            val p = Prefs(ctx)
+            val o = JSONObject()
+                .put("running", running).put("state", state).put("connected", s != null && ready)
+                .put("protocol", protocol).put("isCan", isCan)
+                .put("pending", TripStore.pending(ctx).size).put("upload", Uploader.lastResult)
+                .put("deviceName", p.deviceName).put("car", p.car).put("email", p.email ?: "")
+                .put("adapter", p.adapterName ?: "").put("lastTrip", lastTrip)
+            val lv = JSONObject()
+            if (s != null) for ((k, v) in s.S) lv.put(k, v)
+            o.put("live", lv)
+            val t = s?.trip
+            o.put("recording", t != null)
+            if (t != null) o.put("trip", JSONObject().put("start", t.start).put("dist", t.dist).put("fuel", t.fuel))
+            return o.toString()
+        }
+
+        /** Lets the dashboard send its own OBD commands (health check, clear codes) over the live link. */
+        fun bridgeQuery(cmd: String, timeout: Long, cb: (List<String>) -> Unit) {
+            bridgeEx.execute {
+                val l = instance?.link
+                val res = try { if (l != null && ready && l.connected) l.query(cmd, timeout) else emptyList() } catch (e: Exception) { emptyList() }
+                cb(res)
+            }
+        }
         private const val CH_STATUS = "status"
         private const val CH_ALERT = "alerts"
         private const val CH_TRIP = "trips"
@@ -59,7 +94,7 @@ class RecorderService : Service() {
         }
     }
 
-    private class Trip(val id: String, val start: Long) {
+    internal class Trip(val id: String, val start: Long) {
         var last = start
         var lastSample = 0L
         var lastGeo = 0L
@@ -75,10 +110,11 @@ class RecorderService : Service() {
     private lateinit var prefs: Prefs
     private var worker: Thread? = null
     @Volatile private var stopping = false
-    @Volatile private var link: ElmLink? = null
+    @Volatile internal var link: ElmLink? = null
     private var wake: PowerManager.WakeLock? = null
-    private val S = HashMap<String, Double?>()
-    @Volatile private var trip: Trip? = null
+    internal val S = ConcurrentHashMap<String, Double>()
+    private fun put(k: String, v: Double?) { if (v == null) S.remove(k) else S[k] = v }
+    @Volatile internal var trip: Trip? = null
     private var sup: Set<Int> = emptySet()
     private var locThread: HandlerThread? = null
     private var locListener: LocationListener? = null
@@ -92,6 +128,7 @@ class RecorderService : Service() {
     override fun onCreate() {
         super.onCreate()
         prefs = Prefs(this)
+        instance = this
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(CH_STATUS, "Recorder status", NotificationManager.IMPORTANCE_LOW))
         nm.createNotificationChannel(NotificationChannel(CH_ALERT, "Car warnings", NotificationManager.IMPORTANCE_HIGH).apply { enableVibration(true) })
@@ -132,6 +169,8 @@ class RecorderService : Service() {
         releaseWake()
         try { netCb?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) } } catch (e: Exception) { }
         state = "Stopped"
+        ready = false
+        instance = null
         super.onDestroy()
     }
 
@@ -256,10 +295,14 @@ class RecorderService : Service() {
             if (!ok) return
             val dpn = (l.query("ATDPN").firstOrNull() ?: "").uppercase().removePrefix("A")
             l.isCan = dpn in setOf("6", "7", "8", "9")
+            isCan = l.isCan
+            protocol = l.query("ATDP").firstOrNull() ?: ""
             sup = Obd.supported(l)
             setState("Connected")
+            ready = true
             pollLoop(l)
         } finally {
+            ready = false
             releaseWake()
         }
     }
@@ -273,8 +316,8 @@ class RecorderService : Service() {
         var base: MutableSet<String>? = null
         var baseMil: Boolean? = null
         while (l.connected && !stopping) {
-            for (p in fast) S[Obd.PIDS[p]!!.key] = Obd.readPid(l, p)
-            if (n % 5 == 0) for (p in slow) S[Obd.PIDS[p]!!.key] = Obd.readPid(l, p)
+            for (p in fast) put(Obd.PIDS[p]!!.key, Obd.readPid(l, p))
+            if (n % 5 == 0) for (p in slow) put(Obd.PIDS[p]!!.key, Obd.readPid(l, p))
             n++
             val now = System.currentTimeMillis()
             val on = (S["rpm"] ?: 0.0) > 400

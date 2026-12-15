@@ -153,6 +153,7 @@ class ElmLink(private val ctx: Context, private val device: BluetoothDevice) {
     private var writeChar: BluetoothGattCharacteristic? = null
     private val buf = StringBuilder()
     private val lock = java.lang.Object()
+    private val qlock = Any()
     private val ready = CountDownLatch(1)
     @Volatile var connected = false
         private set
@@ -251,7 +252,9 @@ class ElmLink(private val ctx: Context, private val device: BluetoothDevice) {
         return false
     }
 
-    fun query(cmd: String, timeout: Long = 4000): List<String> {
+    fun query(cmd: String, timeout: Long = 4000): List<String> = synchronized(qlock) { queryInner(cmd, timeout) }
+
+    private fun queryInner(cmd: String, timeout: Long): List<String> {
         val g = gatt ?: return emptyList()
         val ch = writeChar ?: return emptyList()
         if (!connected) return emptyList()
